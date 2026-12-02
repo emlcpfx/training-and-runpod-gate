@@ -1,0 +1,6 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "training-and-runpod-gate",
+  "description": "Mandatory pre-launch CPU/GPU optimization, DataLoader un-stalling, wall-clock compression, and RunPod zero-overspend gate.",
+  "author": { "name": "emlcpfx" }
+}
