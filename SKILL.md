@@ -68,8 +68,15 @@ Never launch a full training run until a 40-200 step benchmark proves DataLoader
      - **0-100% sawtooth GPU util + high CPU** -> DataLoader-starved (fix decompression, warps, zip/mmap I/O).
      - **~10% GPU util + >1000% CPU on a cloud pod** -> uncapped OpenMP/MKL threads fighting container cgroup quota (see Gate 4.4).
    - **GPU contention rule:** One heavy training/inference/ComfyUI job per GPU. Never run review renders or batch inference on an active training GPU (collapses epoch speed ~5x). For light multi-process GPU inference, measure 1 process's peak VRAM first and cap `N <= floor(0.85 * card_VRAM / peak_VRAM)`, then verify `<95%` VRAM and `>0%` CPU 2 minutes after launch.
-4. **Mandatory checkpoint & experiment hygiene:**
-   - Every trainer MUST write `last.pt` atomically (`tmp` + `os.replace`) every epoch/interval containing model weights, optimizer, scheduler, step/epoch, and architecture rebuild flags, and MUST support `--resume` (verified in the smoke test).
+4. **NON-NEGOTIABLE: Every training script MUST be resumable (`last.pt` + `--resume`):**
+   - **Hard gate:** Never launch a training job (>1 epoch or >200 steps) on a script that cannot resume cleanly. If a trainer lacks resumability, add it BEFORE launching.
+   - **Auto-resume by default + `--resume <path>` (`--fresh` to override):** Re-running the exact same launch command after Ctrl+C, OOM, crash, or pod preemption MUST automatically pick up `<out_dir>/last.pt` without manual flag surgery.
+   - **Atomic `last.pt` (`tmp` + `os.replace`) EVERY epoch AND every `--save_every` steps (~10-15 min):** Never rely on `best.pt` alone (`best.pt` often holds weights only and updates only when val improves; resuming from `best.pt` wipes Adam moments and restarts LR schedules from step 0). Atomic `os.replace` guarantees a kill mid-save never leaves a corrupt half-written checkpoint.
+   - **Complete resume payload + config contract:** `last.pt` MUST store `model` (`_orig_mod.` stripped if compiled), `optimizer`, `scheduler`, `scaler` (if fp16), `epoch`, `step` (never reset `step` to 0 like weights-only `safetensors` loaders do!), `best_metric`, and the architecture/hyperparameter contract (`config` dict) - aborting loudly if incompatible flags drifted (`--resume_force` to override).
+   - **Step-exact mid-epoch resume:** Seed per-epoch shuffling deterministically (`seed + epoch`) and skip already-completed batches (`i < step % steps_per_epoch`) or drive the loop by `global_step < total_steps` so resuming from a mid-epoch `save_every` checkpoint never repeats work or overflows `OneCycleLR.total_steps`.
+   - **On-pod checkpoint drain:** On cloud pods (`volumeInGb=0`), sync `last.pt` and `best.pt` off the pod periodically during training (to local disk, R2, or network volume) so a host crash or TTL expiry loses minutes, never hours.
+   - **Prove resume in the pre-launch smoke test:** Run steps `1..20` (`--max_steps 20`), exit, re-run the exact command to `--max_steps 40`, and verify `[RESUME] step=20` with continuous step count, LR, and finite loss.
+5. **Experiment & validation hygiene:**
    - Report clean subject-disjoint validation metrics, never frame-leaky splits.
    - Ensure training conditioning and inference conditioning share ONE exact function (parity-checked) and visually inspect rendered conditioning before training.
 

@@ -88,11 +88,14 @@ def __getitem__(self, i: int):
 
 ---
 
-## 3. PyTorch Trainer + Zero-Stall DataLoader + Live `(data=...)` Timing
+## 3. Resumable PyTorch Trainer + Zero-Stall DataLoader + Live `(data=...)` Timing
+
+Every trainer MUST support atomic `last.pt` saves (every epoch + every `--save_every` steps), automatic resume on restart (`--fresh` to override), config-drift guards, and step-exact mid-epoch resume:
 
 ```python
 import os
 import time
+from pathlib import Path
 import torch
 from torch.utils.data import DataLoader
 
@@ -102,26 +105,56 @@ def _worker_init(_wid: int) -> None:
     cv2.setNumThreads(1)
 
 
-def make_loader(ds, bs: int, workers: int, train: bool = True) -> DataLoader:
+def make_loader(ds, bs: int, workers: int, train: bool = True, seed: int = 0) -> DataLoader:
+    gen = torch.Generator()
+    gen.manual_seed(seed)
     kw = dict(
         num_workers=workers,
         pin_memory=True,
         persistent_workers=workers > 0,
         worker_init_fn=_worker_init if workers > 0 else None,
+        generator=gen if train else None,
     )
     if workers > 0:
         kw["prefetch_factor"] = 4 if train else 2
     return DataLoader(ds, batch_size=bs, shuffle=train, drop_last=train, **kw)
 
 
-def save_atomic(path: str, state: dict) -> None:
-    tmp = f"{path}.tmp"
-    torch.save(state, tmp)
+def strip_compile_prefix(state_dict: dict) -> dict:
+    return {k.replace("_orig_mod.", ""): v for k, v in state_dict.items()}
+
+
+def save_atomic(path: Path, net, opt, sched, epoch: int, step: int, best: float, contract: dict) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save({
+        "model": strip_compile_prefix(net.state_dict()),
+        "opt": opt.state_dict(),
+        "sched": sched.state_dict(),
+        "epoch": int(epoch),
+        "step": int(step),
+        "best": float(best),
+        "contract": contract,
+    }, tmp)
     os.replace(tmp, path)
 
 
-def strip_compile_prefix(state_dict: dict) -> dict:
-    return {k.replace("_orig_mod.", ""): v for k, v in state_dict.items()}
+def maybe_resume(out_dir: Path, net, opt, sched, contract: dict,
+                 resume_path: str = "", fresh: bool = False) -> tuple[int, int, float]:
+    ckpt_path = Path(resume_path) if resume_path else (out_dir / "last.pt")
+    if fresh or not ckpt_path.is_file():
+        return 0, 0, -1e9
+    ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    saved_ctr = ck.get("contract", {})
+    for k, v in contract.items():
+        if saved_ctr.get(k) != v:
+            raise SystemExit(f"RESUME ABORT: '{k}' drifted ({saved_ctr.get(k)!r} != {v!r}); pass --fresh to restart")
+    raw_net = net._orig_mod if hasattr(net, "_orig_mod") else net
+    raw_net.load_state_dict(ck["model"], strict=True)
+    opt.load_state_dict(ck["opt"])
+    sched.load_state_dict(ck["sched"])
+    ep, step, best = int(ck["epoch"]), int(ck["step"]), float(ck["best"])
+    print(f"[RESUME] {ckpt_path} epoch={ep} step={step} best={best:.4f}", flush=True)
+    return ep, step, best
 
 
 # Inside main():
@@ -131,34 +164,61 @@ torch.backends.cudnn.allow_tf32 = True
 torch.backends.cudnn.benchmark = True
 
 opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=0.01, fused=True)
+steps_ep = len(dl_tr)
+total_steps = epochs * steps_ep
+sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=total_steps, pct_start=0.05)
 
-t_step = time.perf_counter()
-t_data_acc = 0.0
-t_iter = time.perf_counter()
+contract = {"arch": "v1", "res": 512, "label_stride": 2}
+start_ep, step, best = maybe_resume(out_dir, net, opt, sched, contract, args.resume, args.fresh)
 
-for step, batch in enumerate(dl_tr, 1):
-    t_data_acc += time.perf_counter() - t_iter
-    batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
-
-    with torch.autocast("cuda", dtype=torch.bfloat16):
-        out = net(batch["img"])
-        # Cast sensitive logits/coords back to fp32 before NLL / CIoU / margin losses
-        loss = compute_loss_fp32_safe(out, batch)
-
-    if not torch.isfinite(loss):
-        raise RuntimeError(f"Non-finite loss at step {step}; aborting before wasting GPU hours")
-
-    opt.zero_grad(set_to_none=True)
-    loss.backward()
-    opt.step()
-
-    if step % 20 == 0:
-        sps = (time.perf_counter() - t_step) / 20.0
-        dps = t_data_acc / 20.0  # Steady state MUST be <= 0.02s (<10% of sps)
-        t_step = time.perf_counter()
-        t_data_acc = 0.0
-        print(f"step={step} loss={loss.item():.4f} s/step={sps:.3f} (data={dps:.3f})", flush=True)
+for ep in range(start_ep, epochs):
+    skip_batches = (step % steps_ep) if (ep == start_ep and step > ep * steps_ep) else 0
+    t_step = time.perf_counter()
+    t_data_acc = 0.0
     t_iter = time.perf_counter()
+
+    for i, batch in enumerate(dl_tr):
+        if i < skip_batches:
+            t_iter = time.perf_counter()
+            continue
+        t_data_acc += time.perf_counter() - t_iter
+        batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            out = net(batch["img"])
+            # Cast sensitive logits/coords back to fp32 before NLL / CIoU / margin losses
+            loss = compute_loss_fp32_safe(out, batch)
+
+        if not torch.isfinite(loss):
+            raise RuntimeError(f"Non-finite loss at step {step}; aborting before wasting GPU hours")
+
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        opt.step()
+        if sched.last_epoch < sched.total_steps - 1:
+            sched.step()
+        step += 1
+
+        if step % 20 == 0:
+            sps = (time.perf_counter() - t_step) / 20.0
+            dps = t_data_acc / 20.0  # Steady state MUST be <= 0.02s (<10% of sps)
+            t_step = time.perf_counter()
+            t_data_acc = 0.0
+            print(f"ep={ep} step={step} loss={loss.item():.4f} s/step={sps:.3f} (data={dps:.3f})", flush=True)
+
+        if save_every and step % save_every == 0:
+            save_atomic(out_dir / "last.pt", net, opt, sched, ep, step, best, contract)
+        if max_steps and step >= max_steps:
+            save_atomic(out_dir / "last.pt", net, opt, sched, ep, step, best, contract)
+            return
+        t_iter = time.perf_counter()
+
+    # End-of-epoch val + atomic best.pt & last.pt save:
+    val_score = evaluate(net, dl_va)
+    if val_score > best:
+        best = val_score
+        save_atomic(out_dir / "best.pt", net, opt, sched, ep + 1, step, best, contract)
+    save_atomic(out_dir / "last.pt", net, opt, sched, ep + 1, step, best, contract)
 ```
 
 ---

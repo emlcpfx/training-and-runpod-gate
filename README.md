@@ -14,6 +14,7 @@ Every rule in this skill exists because skipping it previously cost real wall-cl
 | Stalled PyTorch `DataLoader` starving fast GPUs | **~290 ms/step** (`264 ms` loader stall) | **~84 ms/step** (`<=20 ms` `data=`) | `pin_memory` + `persistent_workers` + `prefetch_factor=4` + worker `cv2.setNumThreads(1)` + `with np.load(...)` + collapsed multi-channel `cv2.warpAffine` + `TF32` + `fused=True` AdamW |
 | Container thread-pool thrashing on cloud pods (120 host cores visible inside 12-core cgroup) | **11% GPU util** (`0.78 s/it`) | **70-98% GPU util** (`0.19 s/it`) | Boot cgroup quota probe (`/sys/fs/cgroup`) + automatic `OMP/MKL/OPENBLAS/NUMEXPR_NUM_THREADS` cap |
 | Multi-stage pipeline wall-clock bloat | **~20-22 hours** serial | **~6-7 hours** (**same `$`**) | Horizontal pod fan-out + multi-GPU DDP at identical total GPU-hours |
+| Non-resumable trainers / weights-only `best.pt` saves | **Hours of epochs lost** on stop, crash, or pod preemption | **<=10 min lost max** | Mandatory atomic `last.pt` (`tmp` + `os.replace`) every epoch + `--save_every` steps with model + optimizer + scheduler + step + config contract, auto-resume on restart, and smoke-tested `1->20->40` resume |
 | Orphaned / stalled / over-TTL RunPod fleets (`volumeInGb=0`) | **$50-$168** burned with 0 files saved | **$0** silent burn | `$0` CPU guard self-test, `--dry_run` (`TTL >= 1.4x` work), R2 presigned-URL staging (zero pod secrets), Cloudflare-safe `pod_selfttl.sh`, external drain + budget watchdogs, detached OS kill timer, and drain-before-kill |
 
 ---
@@ -95,7 +96,8 @@ and RunPod zero-overspend guards).
 2. **Gate 2: GPU Trainer & DataLoader Stall Audit**
    - `TF32` (`matmul` + `cudnn`), `cudnn.benchmark = True`, `bfloat16` autocast (fp32-safe losses + non-finite guard), and `fused=True` AdamW.
    - `pin_memory=True`, `persistent_workers=True`, `prefetch_factor=4`, worker `cv2.setNumThreads(1)`, `with np.load(...)`, and single multi-channel `cv2.warpAffine`.
-   - Mandatory **40-step GPU benchmark** logging `s/step=... (data=...)` (`data <= 0.02 s`), `nvidia-smi` utilization check, and atomic `last.pt` `--resume`.
+   - Mandatory **40-step GPU benchmark** logging `s/step=... (data=...)` (`data <= 0.02 s`) and `nvidia-smi` utilization check.
+   - **NON-NEGOTIABLE Resumability:** Every trainer MUST atomically write `last.pt` (`tmp` + `os.replace`) every epoch + `--save_every` steps (weights, optimizer, scheduler, step, config contract), auto-resume on restart (`--resume` / `--fresh`), drain checkpoints off cloud pods periodically, and prove `1->20->40` step resume in the pre-launch smoke test.
 3. **Gate 3: Wall-Clock Compression & Upload Math**
    - Compress 20 h serial plans into 3-6 h via horizontal pod fan-out or multi-GPU DDP at identical GPU-hours.
    - Present both **Fastest Wall-Clock** and **Minimum Spend (Local Overnight + Cloud >VRAM only)** tables.
