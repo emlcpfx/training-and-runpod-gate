@@ -52,20 +52,22 @@ Never launch a full training run until a 40-200 step benchmark proves DataLoader
    - `torch.autocast("cuda", dtype=torch.bfloat16)` (cast sensitive head outputs back to `fp32` before NLL / CIoU / small-margin losses; log gradient norms and enforce a `--max_skips` non-finite step guard so bf16 NaNs never train silently on black renders for hours).
    - `torch.optim.AdamW(..., fused=True)` when running on CUDA.
    - If using `torch.compile`, strip `_orig_mod.` state_dict prefixes on save/resume/eval and verify uncompiled checkpoint loading.
-2. **Zero-stall DataLoader checklist (train AND val):**
+2. **Zero-stall DataLoader & zero-sync inner loop checklist (train AND val):**
    - `pin_memory=True` paired with `.to(device, non_blocking=True)`
    - `persistent_workers=True` (whenever `num_workers > 0`)
    - `prefetch_factor=4` (train), `prefetch_factor=2` (val)
    - `worker_init_fn` calling `cv2.setNumThreads(1)` inside every spawned worker.
+   - **NEVER use `collate_fn=lambda x: x` returning raw NumPy dicts/lists over IPC:** Pickling/unpickling `1024x1024` NumPy arrays in the main process + calling `torch.as_tensor(np_arr, device="cuda")` on unpinned pageable memory pins the **trainer main thread at 100% CPU (1 core / GIL)** and starves fast GPUs (RTX 5090 / H100) at 40-60% util! Workers MUST return `torch.from_numpy(...)` tensors collated via PyTorch shared memory (`default_collate` + `pin_memory=True`), moved once via `.to(device, non_blocking=True)`.
+   - **Ban ALL GPU->CPU sync barriers inside the training step:** Never call `.item()`, `bool(tensor.any())`, `if tensor > 0:`, `.cpu()`, or `.numpy()` per step or per sample! Each forces `cudaStreamSynchronize()` and stalls the GPU pipeline. Replace `if mask.any(): loss += ...` with branchless masked math (`denom = mask.sum().clamp_min(1)`), batch per-sample `for j in range(B):` Python loops where possible, accumulate loss scalars as 0-D GPU tensors, and call `.item()` ONLY on logging steps (`step % 20 == 0` / `step % 200 == 0`).
    - Always wrap `np.load` in a context manager (`with np.load(path) as z:`) so file descriptors never leak across epochs.
    - Collapse per-channel `cv2.warpAffine` loops (e.g. 3 separate `X/Y/Z` channel warps) into ONE multi-channel `cv2.warpAffine` call on `np.ascontiguousarray(arr)`.
-   - Never call `.item()` or `.cpu()` every step (forces CUDA stream sync); log every `N` steps (`step % 20 == 0`).
-3. **Measure `s/step` AND `(data=...)` in a 40-step smoke test:**
-   - Time `next(dl_tr)` separately from GPU forward/backward and print `s/step=0.XXX (data=0.XXX)` ([pattern](./references/code_patterns.md)).
+3. **Measure `s/step` AND `(data=...)` in a 40-step smoke test (at target rank count):**
+   - Time `next(dl_tr)` separately from GPU forward/backward and print `s/step=0.XXX (data=0.XXX)` ([pattern](./references/code_patterns.md)). On multi-GPU DDP runs, run the smoke at the **full rank count (`N` GPUs)** so multi-rank IPC/CPU contention is measured before committing to a long run.
    - Steady-state `data=` must be `<= 0.02 s` (`<10%` of `s/step`).
-   - Check real device utilization via `nvidia-smi` (NEVER rely on `torch.cuda.mem_get_info()` on Windows WDDM, which reports per-process virtualized headroom and misses other active GPU processes):
-     - **95-100% sustained GPU util** -> healthy GPU-bound (tune precision, batch size, or multi-GPU DDP).
-     - **0-100% sawtooth GPU util + high CPU** -> DataLoader-starved (fix decompression, warps, zip/mmap I/O).
+   - Check real device utilization via `nvidia-smi` + `top -bn1` (NEVER rely on `torch.cuda.mem_get_info()` on Windows WDDM, which reports per-process virtualized headroom and misses other active GPU processes) - **4 distinct signatures:**
+     - **95-100% sustained GPU util** -> healthy GPU-bound (tune precision, batch size, `torch.compile`, or multi-GPU DDP).
+     - **40-65% GPU util + trainer PIDs pinned at ~100% CPU (1.0 core each)** -> **single-thread Python / GIL bottleneck in the main trainer loop!** Caused by unpickling raw NumPy lists (`collate_fn=list`), pageable `torch.as_tensor(..., device=cuda)` copies, per-sample Python `for` loops, or mid-step `bool(t.any())` / `.item()` CUDA syncs. Adding more DataLoader workers will NOT fix this - move tensor conversion to `default_collate` + `pin_memory=True` and remove inner-loop Python/syncs.
+     - **0-100% sawtooth GPU util + workers at high CPU (`data=` >> `0.02 s`)** -> DataLoader worker-starved (fix decompression, compact `256x256` labels, warps, zip/mmap I/O, or worker count).
      - **~10% GPU util + >1000% CPU on a cloud pod** -> uncapped OpenMP/MKL threads fighting container cgroup quota (see Gate 4.4).
    - **GPU contention rule:** One heavy training/inference/ComfyUI job per GPU. Never run review renders or batch inference on an active training GPU (collapses epoch speed ~5x). For light multi-process GPU inference, measure 1 process's peak VRAM first and cap `N <= floor(0.85 * card_VRAM / peak_VRAM)`, then verify `<95%` VRAM and `>0%` CPU 2 minutes after launch.
 4. **NON-NEGOTIABLE: Every training script MUST be resumable (`last.pt` + `--resume`):**
@@ -117,7 +119,8 @@ A pod reporting `RUNNING` under 100% GPU load whose outputs never land locally -
    - **External monitors in SEPARATE local processes/terminals** (guards inside the launcher die when the launcher crashes!):
      1. **Drain stall watcher:** Alarms if pods are live while destination directory newest-file mtime stalls past `N` minutes.
      2. **Budget watchdog:** Polls real billed spend + pod count; treats fleet as finished ONLY after seeing pods live AND observing 3 consecutive empty polls (never exits on an initial empty poll or transient API error).
-   - **Unconditional detached local kill timer:** Spawn an OS-detached process (`Start-Process powershell` on Windows, `nohup ... &` disowned on Linux/macOS) that sleeps `hard_cap_seconds` then runs drain-and-terminate by prefix. **Never use PowerShell `Start-Job`** - it dies when the parent shell exits.
+   - **Unconditional detached local kill timer:** Spawn an OS-detached process (`Start-Process powershell -PassThru` on Windows, `nohup ... &` disowned on Linux/macOS) that sleeps `hard_cap_seconds` then runs drain-and-terminate by prefix. **Never use PowerShell `Start-Job`** - it dies when the parent shell exits.
+   - **MANDATORY 10-second guard-liveness check:** Detached background guards (`WindowStyle Hidden` / `nohup`) fail silently on import errors, bad CLI flags, or missing env vars! Redirect every guard's stdout/stderr to a log file, sleep 5-10 seconds after spawning, and **verify every guard PID is still alive (`Get-Process -Id $p.Id` / `kill -0 $pid`) AND has written its first healthy startup/poll line** before moving on. A crashed watchdog = an unguarded pod.
    - **10-minute post-launch SSH check:** Within 10 min of launch, verify via SSH (`nvidia-smi` + `top -bn1`). `desiredStatus: RUNNING` only means requested; if `runtime` is null or setup failed, terminate immediately so the dead pod doesn't bill or block retries.
 4. **Host Lottery Defenses (Identical Price != Identical Speed):**
    - **CPU lottery (up to 4.9x spread):** RunPod GPU APIs omit host CPU model names. Run a ~4 s stdlib benchmark at boot (before uploading data!) reading **cgroup-allowed** cores (`/sys/fs/cgroup`), not `os.cpu_count()` (which reports all 128 host cores inside an 8-vCPU container), and reject repeat-offender slow CPU parts.

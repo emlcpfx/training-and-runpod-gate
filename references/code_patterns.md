@@ -186,25 +186,29 @@ for ep in range(start_ep, epochs):
 
         with torch.autocast("cuda", dtype=torch.bfloat16):
             out = net(batch["img"])
-            # Cast sensitive logits/coords back to fp32 before NLL / CIoU / margin losses
+            # Cast sensitive logits/coords back to fp32 before NLL / CIoU / margin losses.
+            # NEVER call bool(mask.any()) or .item() inside compute_loss_fp32_safe - use branchless
+            # masked reductions: `(err * mask).sum() / mask.sum().clamp_min(1.0)`!
             loss = compute_loss_fp32_safe(out, batch)
-
-        if not torch.isfinite(loss):
-            raise RuntimeError(f"Non-finite loss at step {step}; aborting before wasting GPU hours")
 
         opt.zero_grad(set_to_none=True)
         loss.backward()
+        gn = torch.nn.utils.clip_grad_norm_(net.parameters(), 2.0)
         opt.step()
         if sched.last_epoch < sched.total_steps - 1:
             sched.step()
         step += 1
 
+        # Sync GPU->CPU ONLY every 20 steps (never per-step .item() or bool(tensor.any())!)
         if step % 20 == 0:
+            loss_val = float(loss.detach().item())
+            if not (loss_val == loss_val and abs(loss_val) < 1e12) or not torch.isfinite(gn):
+                raise RuntimeError(f"Non-finite loss/grad at step {step}; aborting before wasting GPU hours")
             sps = (time.perf_counter() - t_step) / 20.0
             dps = t_data_acc / 20.0  # Steady state MUST be <= 0.02s (<10% of sps)
             t_step = time.perf_counter()
             t_data_acc = 0.0
-            print(f"ep={ep} step={step} loss={loss.item():.4f} s/step={sps:.3f} (data={dps:.3f})", flush=True)
+            print(f"ep={ep} step={step} loss={loss_val:.4f} s/step={sps:.3f} (data={dps:.3f})", flush=True)
 
         if save_every and step % save_every == 0:
             save_atomic(out_dir / "last.pt", net, opt, sched, ep, step, best, contract)
@@ -302,22 +306,41 @@ def presign_r2_get(account_id: str, access_key: str, secret_key: str,
 
 ---
 
-## 6. Detached Local Kill Timer (Windows PowerShell & Linux/macOS)
+## 6. Detached Watchdogs & Kill Timer WITH Startup Liveness Verification
 
-Never rely on `Start-Job` or in-process `try/finally` blocks to terminate cloud pods:
+Never rely on `Start-Job` or in-process `try/finally` blocks, AND never assume a detached hidden process survived startup without checking its PID and log after 5 seconds:
 
 ```powershell
-# Windows PowerShell: survives even if the parent terminal / agent session crashes
-Start-Process powershell -WindowStyle Hidden -ArgumentList @(
-    "-NoProfile",
-    "-Command",
+# Windows PowerShell: launch detached, log stdout/stderr, and VERIFY PIDs survive startup!
+$wd = Start-Process python -PassThru -WindowStyle Hidden `
+    -ArgumentList "scripts/runpod_watchdog.py --prefix myrun- --max-cost 50 --kill" `
+    -RedirectStandardOutput "logs/watchdog_out.log" -RedirectStandardError "logs/watchdog_err.log"
+
+$kt = Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList @(
+    "-NoProfile", "-Command",
     "Start-Sleep -Seconds 14400; python scripts/runpod_kill_prefix.py --prefix myrun- --drain --yes"
 )
+
+Start-Sleep -Seconds 6
+foreach ($p in @($wd, $kt)) {
+    if ($p.HasExited) {
+        throw "ABORT: Guard PID $($p.Id) crashed at startup (exit $($p.ExitCode))! Check logs/watchdog_err.log"
+    }
+}
+Get-Content "logs/watchdog_out.log" -Tail 5
 ```
 
 ```bash
-# Linux / macOS: detached session leader
+# Linux / macOS: detached session leader + 5s PID liveness assertion
+nohup python3 scripts/runpod_watchdog.py --prefix myrun- --max-cost 50 --kill \
+  >logs/watchdog.log 2>&1 &
+WD_PID=$!
 nohup bash -c 'sleep 14400 && python3 scripts/runpod_kill_prefix.py --prefix myrun- --drain --yes' \
-  >/tmp/runpod_kill_timer.log 2>&1 &
-disown
+  >logs/kill_timer.log 2>&1 &
+KT_PID=$!
+disown $WD_PID $KT_PID
+
+sleep 6
+kill -0 "$WD_PID" && kill -0 "$KT_PID" || { echo "ABORT: guard crashed at startup"; cat logs/watchdog.log; exit 1; }
+tail -n 5 logs/watchdog.log
 ```
